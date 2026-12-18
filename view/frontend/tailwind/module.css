@@ -68,7 +68,9 @@
     left: 0;
     margin-top: 4px;
     max-height: 320px;
-    max-width: 100%;
+    /* at least wide enough for country names when the phone field is narrow (e.g. a half-width column) */
+    max-width: calc(100vw - 2rem);
+    min-width: min(18rem, calc(100vw - 2rem));
     overflow: hidden;
     position: absolute;
     top: 100%;
