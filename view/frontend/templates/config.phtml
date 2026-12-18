@@ -1,0 +1,625 @@
+<?php
+/**
+ * Copyright © Mage2Expert. All rights reserved.
+ */
+
+declare(strict_types=1);
+
+use Hyva\Theme\ViewModel\HyvaCsp;
+use Magento\Framework\Escaper;
+use Magento\Framework\View\Element\Template;
+use Mage2Expert\IntTelephone\ViewModel\ConfigProvider;
+
+/**
+ * Hyvä replacement for Mage2Expert_IntTelephone::config.phtml.
+ *
+ * Luma boots the widget with x-magento-init (RequireJS + jQuery). Hyvä has neither, so the same
+ * widget is rebuilt here in plain JavaScript, fed by the base module's own ConfigProvider view model.
+ *
+ * @var Template $block
+ * @var Escaper $escaper
+ * @var HyvaCsp $hyvaCsp
+ * @var ConfigProvider $viewModel
+ */
+$viewModel = $block->getViewModel();
+if (!$viewModel instanceof ConfigProvider || !$viewModel->isEnabled()) {
+    return;
+}
+?>
+<script>
+(() => {
+    'use strict';
+
+    const config = <?= /* @noEscape */ $viewModel->getConfigJson() ?>;
+    const i18n = {
+        invalid: '<?= $escaper->escapeJs(__('Please enter a valid phone number for the selected country.')) ?>',
+        search: '<?= $escaper->escapeJs(__('Search country')) ?>',
+        countries: '<?= $escaper->escapeJs(__('Countries')) ?>'
+    };
+    const SESSION_KEY = 'm2eIntTelCountry';
+    const SELECTOR = 'input[name="telephone"]';
+    const OPEN_CLASS = 'm2e-intltel-panel-open';
+    const RULE = 'mage2expert-international-telephone';
+    const FORMATS = {
+        US: '(###) ###-####', CA: '(###) ###-####', GB: '#### ######', IE: '## #######',
+        IN: '##### #####', PK: '### #######', BD: '####-######', AU: '#### ### ###',
+        NZ: '### ### ####', DE: '#### #######', FR: '# ## ## ## ##', IT: '### #######',
+        ES: '### ### ###', PT: '### ### ###', NL: '# ########', BE: '### ## ## ##',
+        CH: '## ### ## ##', AT: '### #######', SE: '##-### ## ##', NO: '### ## ###',
+        DK: '## ## ## ##', FI: '## ### ####', PL: '### ### ###', RU: '(###) ###-##-##',
+        UA: '## ### ####', BR: '(##) #####-####', MX: '## #### ####', AR: '## ##-####-####',
+        CN: '### ##### #####', JP: '##-####-####', KR: '##-####-####', ZA: '## ### ####',
+        NG: '### ### ####', KE: '### ######', EG: '### ### ####', AE: '## ### ####',
+        SA: '## ### ####', SG: '#### ####', MY: '##-### ####', PH: '### ### ####',
+        TH: '##-###-####', VN: '## ### ## ##', ID: '###-###-####'
+    };
+    const countries = config.countries || [];
+    const wrappers = [];
+    let detection = null;
+    let uid = 0;
+
+    const isAllowedPage = () => {
+        const body = document.body.classList;
+        const multishipping = Array.prototype.some.call(
+            body,
+            (name) => name.indexOf('multishipping-checkout_address-') === 0
+        );
+
+        if (body.contains('checkout-index-index') || multishipping) {
+            return !!config.applyOnCheckout;
+        }
+        if (body.contains('customer-address-form')) {
+            return !!config.applyOnCustomerAddress;
+        }
+        if (body.contains('customer-account-create')) {
+            return !!config.applyOnRegister;
+        }
+        if (body.contains('contact-index-index')) {
+            return !!config.applyOnContactUs;
+        }
+
+        return false;
+    };
+
+    const flagEmoji = (iso2) => {
+        if (!iso2 || iso2.length !== 2) {
+            return '';
+        }
+
+        return String.fromCodePoint(...iso2.toUpperCase().split('').map((c) => 0x1F1E6 + c.charCodeAt(0) - 65));
+    };
+
+    const formatDigits = (digits, iso2) => {
+        const mask = FORMATS[iso2];
+        let result = '';
+        let di = 0;
+
+        if (!mask) {
+            return digits;
+        }
+        for (let i = 0; i < mask.length && di < digits.length; i++) {
+            if (mask.charAt(i) === '#') {
+                result += digits.charAt(di++);
+            } else {
+                result += mask.charAt(i);
+            }
+        }
+
+        return result;
+    };
+
+    const reformatInput = (input, iso2, maxDigits) => {
+        const oldValue = input.value;
+        const caret = input.selectionStart === null ? oldValue.length : input.selectionStart;
+        let digitsBeforeCaret = oldValue.slice(0, caret).replace(/\D/g, '').length;
+        let allDigits = oldValue.replace(/\D/g, '');
+        let newCaret = 0;
+        let seen = 0;
+
+        if (maxDigits) {
+            allDigits = allDigits.slice(0, maxDigits);
+            digitsBeforeCaret = Math.min(digitsBeforeCaret, maxDigits);
+        }
+
+        const newValue = formatDigits(allDigits, iso2);
+        if (newValue === oldValue) {
+            return;
+        }
+        input.value = newValue;
+
+        if (digitsBeforeCaret === 0 || document.activeElement !== input) {
+            return;
+        }
+        while (newCaret < newValue.length && seen < digitsBeforeCaret) {
+            if (/\d/.test(newValue.charAt(newCaret))) {
+                seen++;
+            }
+            newCaret++;
+        }
+        try {
+            input.setSelectionRange(newCaret, newCaret);
+        } catch (e) {
+            // Some input types don't support setSelectionRange - safe to ignore
+        }
+    };
+
+    const detectCountry = () => {
+        if (detection) {
+            return detection;
+        }
+
+        let cached = null;
+        try {
+            cached = window.sessionStorage.getItem(SESSION_KEY);
+        } catch (e) {
+            cached = null;
+        }
+
+        if (cached) {
+            detection = Promise.resolve(cached);
+        } else if (!config.autoDetect || !config.geoIpEndpoint) {
+            detection = Promise.resolve(config.defaultCountry);
+        } else {
+            const controller = typeof AbortController === 'function' ? new AbortController() : null;
+            const timer = controller ? setTimeout(() => controller.abort(), 4000) : null;
+
+            detection = fetch(config.geoIpEndpoint, {
+                credentials: 'omit',
+                signal: controller ? controller.signal : undefined
+            })
+                .then((response) => response.json())
+                .then((response) => {
+                    const country = String(
+                        (response && (response.country_code || response.country)) || config.defaultCountry
+                    ).toUpperCase();
+                    try {
+                        window.sessionStorage.setItem(SESSION_KEY, country);
+                    } catch (e) {
+                        // sessionStorage may be unavailable - safe to ignore
+                    }
+
+                    return country;
+                })
+                .catch(() => config.defaultCountry)
+                .finally(() => timer && clearTimeout(timer));
+        }
+
+        return detection;
+    };
+
+    const findCountry = (iso2) => countries.find((item) => item.iso2 === iso2);
+
+    const expectedDigits = (input) => parseInt(input.dataset.intltelDigits || '0', 10);
+
+    const isValidNumber = (input) => {
+        const expected = expectedDigits(input);
+        const value = input.value.trim();
+
+        if (!config.digitValidationEnabled || !expected || value === '') {
+            return true;
+        }
+
+        return value.replace(/\D/g, '').length === expected;
+    };
+
+    const usesHyvaValidation = (form) => !!(form && /formValidation/.test(form.getAttribute('x-data') || ''));
+
+    const showError = (wrapper, message) => {
+        let error = wrapper.querySelector(':scope > .m2e-intltel-error');
+        const input = wrapper.m2eInput;
+
+        if (!message) {
+            if (error) {
+                error.remove();
+            }
+            input.removeAttribute('aria-invalid');
+            input.removeAttribute('aria-describedby');
+
+            return;
+        }
+        if (!error) {
+            error = document.createElement('p');
+            error.className = 'm2e-intltel-error field-error';
+            error.id = input.id ? input.id + '-intltel-error' : 'm2e-intltel-error-' + (++uid);
+            error.setAttribute('role', 'alert');
+            wrapper.appendChild(error);
+        }
+        error.textContent = message;
+        input.setAttribute('aria-invalid', 'true');
+        input.setAttribute('aria-describedby', error.id);
+    };
+
+    /**
+     * Forms without Hyvä's formValidation (e.g. the contact form): check on blur and block submit.
+     */
+    const revalidate = (wrapper) => {
+        const input = wrapper.m2eInput;
+
+        if (usesHyvaValidation(input.form)) {
+            return;
+        }
+        showError(wrapper, isValidNumber(input) ? '' : i18n.invalid);
+    };
+
+    const setOpen = (wrapper, open) => {
+        const trigger = wrapper.m2eTrigger;
+
+        wrapper.classList.toggle(OPEN_CLASS, open);
+        trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+    };
+
+    const closeAll = (except) => {
+        wrappers.forEach((wrapper) => {
+            if (wrapper !== except && wrapper.classList.contains(OPEN_CLASS)) {
+                setOpen(wrapper, false);
+            }
+        });
+    };
+
+    const getOrCreateHidden = (form, name) => {
+        let field = Array.prototype.find.call(form.elements, (el) => el.name === name);
+
+        if (!field) {
+            field = document.createElement('input');
+            field.type = 'hidden';
+            field.name = name;
+            form.appendChild(field);
+        }
+
+        return field;
+    };
+
+    const syncLayout = (wrapper) => {
+        const input = wrapper.m2eInput;
+        const trigger = wrapper.m2eTrigger;
+
+        if (!trigger.offsetWidth) {
+            return;
+        }
+        input.style.paddingLeft = (trigger.offsetWidth + 8) + 'px';
+        trigger.style.height = (input.offsetHeight - 2) + 'px';
+    };
+
+    const applyCountry = (wrapper, country) => {
+        const input = wrapper.m2eInput;
+        const trigger = wrapper.m2eTrigger;
+
+        wrapper.dataset.selectedIso2 = country.iso2;
+        trigger.querySelector('.m2e-intltel-flag').textContent = config.showFlags ? flagEmoji(country.iso2) : '';
+        trigger.querySelector('.m2e-intltel-dial').textContent = '+' + country.dialCode;
+        trigger.setAttribute('aria-label', country.name + ' +' + country.dialCode);
+        input.dataset.intltelDigits = country.digits || '';
+        input.dataset.intltelIso2 = country.iso2;
+        input.setAttribute('data-intltel-country', country.iso2);
+        wrapper.m2eCountryFields.forEach((field) => {
+            field.value = country.iso2;
+        });
+        wrapper.m2eOptions.forEach((option) => {
+            option.setAttribute('aria-selected', option.dataset.iso2 === country.iso2 ? 'true' : 'false');
+        });
+        syncLayout(wrapper);
+
+        if (input.value !== '') {
+            reformatInput(input, country.iso2, config.digitValidationEnabled ? country.digits : null);
+        }
+    };
+
+    const visibleOptions = (wrapper) => wrapper.m2eOptions.filter((option) => !option.hidden);
+
+    const buildOption = (country, listId) => {
+        const option = document.createElement('li');
+
+        option.className = 'm2e-intltel-option';
+        option.id = listId + '-' + country.iso2;
+        option.setAttribute('role', 'option');
+        option.tabIndex = -1;
+        option.dataset.iso2 = country.iso2;
+
+        if (config.showFlags) {
+            const flag = document.createElement('span');
+            flag.className = 'm2e-intltel-flag';
+            flag.setAttribute('aria-hidden', 'true');
+            flag.textContent = flagEmoji(country.iso2);
+            option.appendChild(flag);
+        }
+
+        const name = document.createElement('span');
+        name.className = 'm2e-intltel-name';
+        name.textContent = country.name;
+        option.appendChild(name);
+
+        const dial = document.createElement('span');
+        dial.className = 'm2e-intltel-dial';
+        dial.textContent = '+' + country.dialCode;
+        option.appendChild(dial);
+
+        return option;
+    };
+
+    const enhance = (input) => {
+        if (input.dataset.m2eIntTelEnhanced || input.type === 'hidden' || !countries.length) {
+            return;
+        }
+        input.dataset.m2eIntTelEnhanced = '1';
+
+        const listId = 'm2e-intltel-list-' + (++uid);
+        const wrapper = document.createElement('div');
+        const trigger = document.createElement('button');
+        const panel = document.createElement('div');
+        const searchWrap = document.createElement('div');
+        const search = document.createElement('input');
+        const listWrap = document.createElement('div');
+        const list = document.createElement('ul');
+
+        wrapper.className = 'm2e-intltel';
+        trigger.type = 'button';
+        trigger.className = 'm2e-intltel-trigger';
+        trigger.setAttribute('aria-haspopup', 'listbox');
+        trigger.setAttribute('aria-expanded', 'false');
+        trigger.setAttribute('aria-controls', listId);
+        ['m2e-intltel-flag', 'm2e-intltel-dial', 'm2e-intltel-caret'].forEach((className) => {
+            const span = document.createElement('span');
+            span.className = className;
+            span.setAttribute('aria-hidden', 'true');
+            trigger.appendChild(span);
+        });
+
+        panel.className = 'm2e-intltel-panel';
+        searchWrap.className = 'm2e-intltel-search-wrap';
+        search.type = 'text';
+        search.className = 'm2e-intltel-search';
+        search.placeholder = i18n.search;
+        search.setAttribute('aria-label', i18n.search);
+        search.setAttribute('aria-controls', listId);
+        search.autocomplete = 'off';
+        listWrap.className = 'm2e-intltel-list-wrap';
+        list.className = 'm2e-intltel-list';
+        list.id = listId;
+        list.setAttribute('role', 'listbox');
+        list.setAttribute('aria-label', i18n.countries);
+
+        const options = countries.map((country) => buildOption(country, listId));
+        options.forEach((option) => list.appendChild(option));
+
+        searchWrap.appendChild(search);
+        listWrap.appendChild(list);
+        panel.appendChild(searchWrap);
+        panel.appendChild(listWrap);
+
+        input.classList.add('m2e-intltel-input');
+        input.parentNode.insertBefore(wrapper, input);
+        wrapper.appendChild(trigger);
+        wrapper.appendChild(input);
+        wrapper.appendChild(panel);
+
+        if (usesHyvaValidation(input.form)) {
+            let rules = {};
+            try {
+                rules = JSON.parse(input.dataset.validate || '{}') || {};
+            } catch (e) {
+                rules = {};
+            }
+            rules[RULE] = true;
+            input.dataset.validate = JSON.stringify(rules);
+        }
+
+        wrapper.m2eInput = input;
+        wrapper.m2eTrigger = trigger;
+        wrapper.m2eOptions = options;
+        wrapper.m2eCountryFields = input.form && config.countryCodeFieldName
+            ? [
+                getOrCreateHidden(input.form, config.countryCodeFieldName),
+                getOrCreateHidden(input.form, 'address[' + config.countryCodeFieldName + ']')
+            ]
+            : [];
+        wrappers.push(wrapper);
+
+        const open = () => {
+            closeAll(wrapper);
+            setOpen(wrapper, true);
+            search.value = '';
+            options.forEach((option) => {
+                option.hidden = false;
+            });
+            const selected = options.find((option) => option.dataset.iso2 === wrapper.dataset.selectedIso2);
+            if (selected) {
+                listWrap.scrollTop = selected.offsetTop - listWrap.offsetTop;
+            }
+            search.focus();
+        };
+
+        const close = (focusTrigger) => {
+            setOpen(wrapper, false);
+            if (focusTrigger) {
+                trigger.focus();
+            }
+        };
+
+        const select = (option) => {
+            const country = findCountry(option.dataset.iso2);
+            if (!country) {
+                return;
+            }
+            wrapper.m2eManualSelection = true;
+            applyCountry(wrapper, country);
+            close(false);
+            input.focus();
+            if (input.value !== '') {
+                revalidate(wrapper);
+                input.dispatchEvent(new Event('change', {bubbles: true}));
+            }
+        };
+
+        trigger.addEventListener('click', (event) => {
+            event.preventDefault();
+            if (wrapper.classList.contains(OPEN_CLASS)) {
+                close(false);
+            } else {
+                open();
+            }
+        });
+
+        trigger.addEventListener('keydown', (event) => {
+            if (event.key === 'ArrowDown' && !wrapper.classList.contains(OPEN_CLASS)) {
+                event.preventDefault();
+                open();
+            }
+        });
+
+        search.addEventListener('input', () => {
+            const term = search.value.trim().toLowerCase();
+            options.forEach((option) => {
+                const name = option.querySelector('.m2e-intltel-name').textContent.toLowerCase();
+                const dial = option.querySelector('.m2e-intltel-dial').textContent;
+                option.hidden = !(name.indexOf(term) !== -1 || (term.charAt(0) === '+' && dial.indexOf(term) === 0));
+            });
+        });
+
+        search.addEventListener('keydown', (event) => {
+            if (event.key === 'ArrowDown') {
+                event.preventDefault();
+                const first = visibleOptions(wrapper)[0];
+                if (first) {
+                    first.focus();
+                }
+            } else if (event.key === 'Enter') {
+                event.preventDefault();
+                const first = visibleOptions(wrapper)[0];
+                if (first) {
+                    select(first);
+                }
+            }
+        });
+
+        list.addEventListener('click', (event) => {
+            const option = event.target.closest('.m2e-intltel-option');
+            if (option) {
+                select(option);
+            }
+        });
+
+        list.addEventListener('keydown', (event) => {
+            const option = event.target.closest('.m2e-intltel-option');
+            const visible = visibleOptions(wrapper);
+            const index = visible.indexOf(option);
+
+            if (!option) {
+                return;
+            }
+            if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                event.preventDefault();
+                const next = visible[index + (event.key === 'ArrowDown' ? 1 : -1)];
+                if (next) {
+                    next.focus();
+                } else if (event.key === 'ArrowUp') {
+                    search.focus();
+                }
+            } else if (event.key === 'Home' || event.key === 'End') {
+                event.preventDefault();
+                (event.key === 'Home' ? visible[0] : visible[visible.length - 1]).focus();
+            } else if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                select(option);
+            }
+        });
+
+        panel.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                event.stopPropagation();
+                close(true);
+            } else if (event.key === 'Tab') {
+                close(false);
+            }
+        });
+
+        input.addEventListener('input', () => {
+            if (input.dataset.intltelIso2) {
+                reformatInput(
+                    input,
+                    input.dataset.intltelIso2,
+                    config.digitValidationEnabled ? expectedDigits(input) : null
+                );
+            }
+            if (wrapper.querySelector(':scope > .m2e-intltel-error') && isValidNumber(input)) {
+                showError(wrapper, '');
+            }
+        });
+
+        input.addEventListener('focus', () => syncLayout(wrapper));
+
+        input.addEventListener('blur', () => {
+            if (input.value !== '') {
+                revalidate(wrapper);
+            }
+        });
+
+        const existing = config.existingCountryCode && findCountry(config.existingCountryCode);
+        if (existing) {
+            wrapper.m2eManualSelection = true;
+        }
+        applyCountry(wrapper, existing || findCountry(config.defaultCountry) || countries[0]);
+
+        detectCountry().then((iso2) => {
+            const country = findCountry(iso2);
+            if (country && !wrapper.m2eManualSelection && country.iso2 !== wrapper.dataset.selectedIso2) {
+                applyCountry(wrapper, country);
+            }
+        });
+    };
+
+    const scan = () => document.querySelectorAll(SELECTOR).forEach(enhance);
+
+    window.mage2expertIntTelephoneEnabled = !!config.enabled;
+
+    if (!config.enabled || !isAllowedPage()) {
+        return;
+    }
+
+    // Run now, before Alpine initialises the forms, so Alpine binds the moved input in place.
+    scan();
+
+    document.addEventListener('click', (event) => {
+        wrappers.forEach((wrapper) => {
+            if (!wrapper.contains(event.target)) {
+                setOpen(wrapper, false);
+            }
+        });
+    });
+
+    // Contact-style forms without Hyvä formValidation: block the submit when the number is invalid.
+    document.addEventListener('submit', (event) => {
+        const form = event.target;
+        if (usesHyvaValidation(form)) {
+            return;
+        }
+        const invalid = wrappers.find((wrapper) => wrapper.m2eInput.form === form && !isValidNumber(wrapper.m2eInput));
+        if (invalid) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            showError(invalid, i18n.invalid);
+            invalid.m2eInput.focus();
+        }
+    }, true);
+
+    window.addEventListener('resize', () => wrappers.forEach(syncLayout));
+
+    window.addEventListener('DOMContentLoaded', () => {
+        if (window.hyva && hyva.formValidation && typeof hyva.formValidation.addRule === 'function') {
+            hyva.formValidation.addRule(RULE, (value, options, field) => {
+                const input = field && field.element;
+                return !input || isValidNumber(input) ? true : i18n.invalid;
+            });
+        }
+        scan();
+        wrappers.forEach(syncLayout);
+
+        let timer;
+        new MutationObserver(() => {
+            clearTimeout(timer);
+            timer = setTimeout(scan, 150);
+        }).observe(document.body, {childList: true, subtree: true});
+    });
+})();
+</script>
+<?php $hyvaCsp->registerInlineScript() ?>
